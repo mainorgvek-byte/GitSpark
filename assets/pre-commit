@@ -1,0 +1,7 @@
+#!/bin/sh
+# Installed by `gitspark init-hooks`
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged_files" ] && exit 0
+
+exec gitspark scan . --mode pre-commit --files $staged_files
