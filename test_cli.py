@@ -506,3 +506,58 @@ def test_unchecked_files_are_reported(tmp_path: Path, capsys: pytest.CaptureFixt
 
     assert "Not checked (1):" in text
     assert "big.py: too large" in text
+
+
+
+# --- init-hooks --repo -----------------------------------------------------
+
+
+def _git_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    repo = _repo(tmp_path, files)
+    for args in (["init", "-q"], ["config", "user.email", "t@example.com"], ["config", "user.name", "t"]):
+        assert _git(repo, *args).returncode == 0
+    return repo
+
+
+@needs_git
+def test_init_hooks_repo_does_not_touch_global_config(isolated_home: Path, tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path, {})
+
+    assert main(["init-hooks", "--repo", str(repo)]) == 0
+
+    assert (repo / ".git" / "hooks" / "pre-commit").is_file()
+    assert _git(repo, "config", "--local", "core.hooksPath").stdout.strip().endswith(".git/hooks")
+    assert _global_hooks_path() == ""
+
+
+@needs_git
+def test_init_hooks_repo_keeps_foreign_hooks_path(
+    isolated_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _git_repo(tmp_path, {})
+    _git(repo, "config", "core.hooksPath", ".husky")
+
+    assert main(["init-hooks", "--repo", str(repo)]) == 2
+    assert ".husky" in capsys.readouterr().err
+    assert _git(repo, "config", "core.hooksPath").stdout.strip() == ".husky"
+
+
+@needs_git
+def test_init_hooks_repo_requires_a_repository(
+    isolated_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["init-hooks", "--repo", str(tmp_path)]) == 2
+    assert "is not a git repository" in capsys.readouterr().err
+
+
+@needs_git
+def test_repo_hook_blocks_commit(isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parent.parent))
+    repo = _git_repo(tmp_path, {"bad.py": EVAL_LINE})
+    assert main(["init-hooks", "--repo", str(repo)]) == 0
+
+    _git(repo, "add", "bad.py")
+    blocked = _git(repo, "commit", "-q", "-m", "bad")
+
+    assert blocked.returncode != 0
+    assert "HYG001" in blocked.stdout + blocked.stderr

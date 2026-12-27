@@ -12,13 +12,17 @@ if git diff --cached --quiet --no-renames --diff-filter=ACMT; then
     exit 0
 fi
 
-# 3. Чим запускати GitSpark.
-if command -v gitspark >/dev/null 2>&1; then
+# 3. Чим запускати GitSpark. Спершу той Python, з якого виконано init-hooks.
+# -P: не імпортувати код із репозиторію, який перевіряємо.
+hook_python=@PYTHON@
+if [ -x "$hook_python" ] && "$hook_python" -P -c "import GitSpark.cli" >/dev/null 2>&1; then
+    set -- "$hook_python" -P -m GitSpark.cli
+elif command -v gitspark >/dev/null 2>&1; then
     set -- gitspark
-elif python3 -c "import GitSpark.cli" >/dev/null 2>&1; then
-    set -- python3 -m GitSpark.cli
-elif python -c "import GitSpark.cli" >/dev/null 2>&1; then
-    set -- python -m GitSpark.cli
+elif python3 -P -c "import GitSpark.cli" >/dev/null 2>&1; then
+    set -- python3 -P -m GitSpark.cli
+elif python -P -c "import GitSpark.cli" >/dev/null 2>&1; then
+    set -- python -P -m GitSpark.cli
 else
     echo "gitspark: not found, commit is NOT checked" >&2
     exit 0

@@ -22,6 +22,7 @@
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -58,6 +59,7 @@ HOOK_TEMPLATE = "assets/pre-commit"  # відносно пакета `GitSpark`
 HOOK_NAME = "pre-commit"
 HOOK_MARKER = "Installed by `gitspark init-hooks`"  # рядок у шаблоні: «цей хук наш»
 HOOK_MODE = 0o755
+HOOK_PYTHON_PLACEHOLDER = "@PYTHON@"  # у шаблоні: шлях до Python, з якого виконано init-hooks
 
 # Значення, яке можна покласти в JSON. Рекурсивний тип: список/словник із таких самих значень.
 JsonValue = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
@@ -166,17 +168,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_hooks = commands.add_parser(
         "init-hooks",
-        help="install the global pre-commit hook (git config --global core.hooksPath)",
+        help="install the pre-commit hook for all repositories, or for one with --repo",
         description=(
-            "Write the GitSpark pre-commit hook to a hooks directory and point "
-            "`git config --global core.hooksPath` at it."
+            "Write the GitSpark pre-commit hook and point git's core.hooksPath at it: "
+            "globally by default, or only for one repository with --repo."
         ),
     )
-    init_hooks.add_argument(
+    where = init_hooks.add_mutually_exclusive_group()
+    where.add_argument(
+        "--repo",
+        nargs="?",
+        const=".",
+        metavar="PATH",
+        help="install only for this repository (default PATH: .)",
+    )
+    where.add_argument(
         "--dir",
         dest="hooks_dir",
         metavar="DIR",
-        help="hooks directory (default: ~/.config/gitspark/hooks)",
+        help="directory for the global hook (default: ~/.config/gitspark/hooks)",
     )
     init_hooks.add_argument(
         "--force",
@@ -396,7 +406,8 @@ def default_hooks_dir() -> Path:
 def read_hook_template() -> str:
     """Шаблон хука з пакета: без BOM і з переносами `\\n` (CRLF ламає shebang)."""
     text = resources.files("GitSpark").joinpath(HOOK_TEMPLATE).read_text(encoding="utf-8")
-    return text.removeprefix("\ufeff").replace("\r\n", "\n")
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n")
+    return text.replace(HOOK_PYTHON_PLACEHOLDER, shlex.quote(Path(sys.executable).as_posix()))
 
 
 def write_hook(hooks_dir: Path, template: str, *, force: bool) -> Path:
@@ -416,9 +427,11 @@ def write_hook(hooks_dir: Path, template: str, *, force: bool) -> Path:
     return hook
 
 
-def run_git_config(args: Sequence[str], *, check: bool) -> subprocess.CompletedProcess[str]:
+def run_git_config(args: Sequence[str], *, check: bool, repo: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """`git config` для одного репозиторію (`repo`) або глобально (`None`)."""
+    scope = ["config", "--global"] if repo is None else ["-C", str(repo), "config", "--local"]
     return subprocess.run(
-        ["git", "config", "--global", *args],
+        ["git", *scope, *args],
         check=check,
         capture_output=True,
         text=True,
@@ -426,13 +439,48 @@ def run_git_config(args: Sequence[str], *, check: bool) -> subprocess.CompletedP
     )
 
 
-def set_global_hooks_path(hooks_dir: Path) -> str | None:
-    previous = run_git_config(["--get", "core.hooksPath"], check=False).stdout.strip() or None
-    run_git_config(["core.hooksPath", hooks_dir.as_posix()], check=True)
+def get_hooks_path(repo: Path | None) -> str | None:
+    return run_git_config(["--get", "core.hooksPath"], check=False, repo=repo).stdout.strip() or None
+
+
+def set_hooks_path(hooks_dir: Path, repo: Path | None) -> str | None:
+    previous = get_hooks_path(repo)
+    run_git_config(["core.hooksPath", hooks_dir.as_posix()], check=True, repo=repo)
     return previous
 
 
-def run_init_hooks(hooks_dir: Path | None, force: bool, stdout: TextIO, stderr: TextIO) -> int:
+def repo_hooks_dir(repo: Path, *, force: bool) -> Path:
+    """Папка `.git/hooks` репозиторію. Чужий локальний `core.hooksPath` (husky) без `force` не чіпаємо."""
+    done = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if done.returncode != 0:
+        raise HookInstallError(f"{repo.as_posix()} is not a git repository")
+    hooks_dir = Path(done.stdout.strip()).resolve() / "hooks"
+    current = get_hooks_path(repo)
+    if current is not None and Path(current) != hooks_dir and not force:
+        raise HookInstallError(f"this repository already uses core.hooksPath {current}; use --force to replace it")
+    return hooks_dir
+
+
+def run_init_hooks(
+    hooks_dir: Path | None, force: bool, stdout: TextIO, stderr: TextIO, repo: Path | None = None
+) -> int:
+    if repo is not None:
+        repo = repo.expanduser().resolve()
+        try:
+            hooks_dir = repo_hooks_dir(repo, force=force)
+        except HookInstallError as exc:
+            stderr.write(f"{PROG}: error: {exc}\n")
+            return EXIT_USAGE
+        except FileNotFoundError:
+            stderr.write(f"{PROG}: error: git was not found on PATH; install git and run init-hooks again\n")
+            return EXIT_USAGE
+    scope = "--global" if repo is None else "--local"
     target = (hooks_dir or default_hooks_dir()).expanduser().resolve()
     try:
         hook = write_hook(target, read_hook_template(), force=force)
@@ -444,23 +492,24 @@ def run_init_hooks(hooks_dir: Path | None, force: bool, stdout: TextIO, stderr: 
         return EXIT_USAGE
 
     try:
-        previous = set_global_hooks_path(target)
+        previous = set_hooks_path(target, repo)
     except FileNotFoundError:
         stderr.write(f"{PROG}: error: git was not found on PATH; install git and run init-hooks again\n")
         return EXIT_USAGE
     except subprocess.CalledProcessError as exc:
         details = (exc.stderr or "").strip() or f"exit code {exc.returncode}"
-        stderr.write(f"{PROG}: error: git config --global core.hooksPath failed: {details}\n")
+        stderr.write(f"{PROG}: error: git config {scope} core.hooksPath failed: {details}\n")
         return EXIT_USAGE
     except OSError as exc:
         stderr.write(f"{PROG}: error: cannot run git: {exc.strerror or exc}\n")
         return EXIT_USAGE
 
     stdout.write(f"Installed pre-commit hook: {hook.as_posix()}\n")
-    stdout.write(f"Set git config --global core.hooksPath {target.as_posix()}\n")
+    stdout.write(f"Set git config {scope} core.hooksPath {target.as_posix()}\n")
     if previous is not None and Path(previous).expanduser() != target:
         stdout.write(f"Replaced previous core.hooksPath: {previous}\n")
-    stdout.write("Every `git commit` now scans the staged files with GitSpark (skip once: git commit --no-verify).\n")
+    commits = "Every `git commit`" if repo is None else f"Every `git commit` in {repo.as_posix()}"
+    stdout.write(f"{commits} now scans the staged files with GitSpark (skip once: git commit --no-verify).\n")
     return EXIT_OK
 
 
@@ -494,8 +543,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_explain(str(namespace.rule_id), stderr)
     if command == "init-hooks":
         hooks_dir: str | None = namespace.hooks_dir
+        repo: str | None = namespace.repo
         return run_init_hooks(
-            None if hooks_dir is None else Path(hooks_dir), bool(namespace.force), stdout, stderr
+            None if hooks_dir is None else Path(hooks_dir),
+            bool(namespace.force),
+            stdout,
+            stderr,
+            repo=None if repo is None else Path(repo),
         )
 
     parser.print_help(stderr)
