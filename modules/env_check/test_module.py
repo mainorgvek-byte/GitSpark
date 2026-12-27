@@ -361,3 +361,24 @@ def test_module_does_not_import_other_scanner_modules() -> None:
 
     assert not any(name.startswith(("GitSpark.modules.secrets", "GitSpark.modules.code_hygiene")) for name in imported)
     assert "GitSpark.core.ScanSession" in imported
+
+
+def test_bom_does_not_hide_the_first_variable(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, ".env.example", "API_KEY=\n")
+    _write(repo, ".env", "\ufeffAPI_KEY=Zk9vQ2mX7pLw4Rt\n")
+
+    assert run(_context(repo), ()).findings == ()
+
+
+
+
+def test_target_in_build_is_checked_but_full_scan_ignores_it(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "build/.env", "API_KEY=changeme\n")
+
+    full = run(_context(repo), ())
+    target = run(_context(repo, (Path("build/.env"),)), ())
+
+    assert full.findings == ()
+    assert [finding.rule_id for finding in target.findings] == ["ENV003"]

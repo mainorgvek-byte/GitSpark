@@ -23,7 +23,7 @@ from GitSpark.core.Executor import execute_plan
 from GitSpark.core.ModuleContracts import Finding, ModuleReport, ModuleStatus, RunContext, RunSummary
 from GitSpark.core.ModuleRegistry import ModuleFunc, ModuleRegistry
 from GitSpark.core.RunSummary import build_summary
-from GitSpark.core.ScanSession import SESSION_OPTION, ScanSession, get_scan_session
+from GitSpark.core.ScanSession import SESSION_OPTION, FileSkipped, ScanSession, get_scan_session
 from GitSpark.modules.code_hygiene import module as code_hygiene
 from GitSpark.modules.env_check import module as env_check
 from GitSpark.modules.secrets import module as secrets
@@ -50,7 +50,7 @@ DEFAULT_MODE = "manual"
 
 
 class ScanRequestError(ValueError):
-    """Запит не можна виконати: немає репозиторію, невідомі чи порожні модулі."""
+    """Запит не можна виконати: немає репозиторію чи вказаного файлу, невідомі чи порожні модулі."""
 
 
 @dataclass(frozen=True)
@@ -80,6 +80,7 @@ class ScanRunResult:
     skipped_modules: tuple[str, ...]
     disk_reads: int  # читань з диска саме за цей прогін (для всіх модулів разом)
     duration_ms: float
+    skipped_files: tuple[FileSkipped, ...] = ()  # є в репозиторії, але вміст не перевірено
 
     @property
     def status(self) -> ModuleStatus:
@@ -150,6 +151,24 @@ def prepare_session(repo_root: Path, request: ScanRequest) -> ScanSession:
     return get_scan_session(probe)
 
 
+def validate_targets(session: ScanSession, target_files: tuple[Path, ...]) -> None:
+    """Кожен явно вказаний файл має існувати всередині репозиторію.
+
+    Інакше одруківка в імені дала б «OK», хоча насправді нічого не перевірено.
+    """
+    problems: list[str] = []
+    for target in dict.fromkeys(target_files):
+        resolved = session.resolve(session.repo_root / target)
+        if resolved is None:
+            problems.append(f"{target} (outside the repository)")
+        elif resolved.is_dir():
+            problems.append(f"{target} (is a directory)")
+        elif not resolved.exists():
+            problems.append(f"{target} (not found)")
+    if problems:
+        raise ScanRequestError(f"cannot scan target file(s): {', '.join(problems)}")
+
+
 def build_registry() -> ModuleRegistry:
     """Новий реєстр із доступними модулями (новий на кожен прогін: без глобального стану)."""
     registry = ModuleRegistry()
@@ -179,6 +198,7 @@ def run_scan(request: ScanRequest) -> ScanRunResult:
     started = time.perf_counter()
     repo_root = validate_request(request)
     session = prepare_session(repo_root, request)
+    validate_targets(session, request.target_files)
     reads_before = session.disk_reads
 
     context = build_context(repo_root, request, session)
@@ -196,4 +216,6 @@ def run_scan(request: ScanRequest) -> ScanRunResult:
         skipped_modules=result.skipped,
         disk_reads=session.disk_reads - reads_before,
         duration_ms=duration_ms,
+        skipped_files=session.skipped_files(),
     )
+

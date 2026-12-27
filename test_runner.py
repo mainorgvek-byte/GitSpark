@@ -220,3 +220,49 @@ def test_result_and_request_are_frozen(tmp_path: Path) -> None:
         setattr(result, "disk_reads", 0)    # перевіряємо саме заборону зміни
     with pytest.raises(FrozenInstanceError):
         setattr(request, "mode", "ci")    # перевіряємо саме заборону зміни
+
+
+# --- явно вказані файли й файли з коміту -----------------------------------
+
+
+@pytest.mark.parametrize(
+    "target, reason", [("gone.py", "not found"), ("src", "is a directory"), ("../x.py", "outside the repository")]
+)
+def test_bad_target_file_is_a_request_error(tmp_path: Path, target: str, reason: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "src/a.py", "x = 1\n")
+
+    with pytest.raises(ScanRequestError, match=reason):
+        run_scan(ScanRequest(repo_path=repo, target_files=(Path("src/a.py"), Path(target))))
+
+
+@pytest.mark.parametrize("relative", ["src/build/s.py", "dist/s.js", ".vscode/settings.json"])
+def test_committable_dirs_are_checked_only_for_commits_and_targets(tmp_path: Path, relative: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, relative, PASSWORD_LINE)
+
+    def rules(request: ScanRequest) -> list[str]:
+        return [finding.rule_id for finding in run_scan(request).findings()]
+
+    assert "SEC010" in rules(ScanRequest(repo_path=repo, mode="pre-commit"))
+    assert "SEC010" in rules(ScanRequest(repo_path=repo, target_files=(Path(relative),)))
+    assert rules(ScanRequest(repo_path=repo)) == []
+
+
+def test_node_modules_stay_ignored_in_commits(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "node_modules/x.js", PASSWORD_LINE)
+
+    assert run_scan(ScanRequest(repo_path=repo, mode="pre-commit")).findings() == ()
+
+
+
+@pytest.mark.parametrize(
+    "target, reason", [("gone.py", "not found"), ("src", "is a directory"), ("../x.py", "outside the repository")]
+)
+def test_bad_target_file_is_a_request_error(tmp_path: Path, target: str, reason: str) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "src/a.py", "x = 1\n")
+
+    with pytest.raises(ScanRequestError, match=reason):
+        run_scan(ScanRequest(repo_path=repo, target_files=(Path("src/a.py"), Path(target))))

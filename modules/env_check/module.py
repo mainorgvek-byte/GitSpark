@@ -36,6 +36,7 @@ from GitSpark.core.ScanSession import (
     FileSkipped,
     ScanSession,
     get_scan_session,
+    ignored_dirs_for,
 )
 from GitSpark.modules.env_check.rules import (
     TEMPLATE_SUFFIXES,
@@ -96,12 +97,12 @@ class RunState:
 # ---------------------------------------------------------------------------
 
 
-def is_ignored(relative: Path) -> bool:
+def is_ignored(relative: Path, ignored_dirs: frozenset[str] = IGNORED_DIRS) -> bool:
     """Чи лежить файл у службовій директорії."""
-    return any(part in IGNORED_DIRS for part in relative.parts[:-1])
+    return any(part in ignored_dirs for part in relative.parts[:-1])
 
 
-def walk_repo(repo_root: Path, errors: list[str]) -> list[Path]:
+def walk_repo(repo_root: Path, errors: list[str], ignored_dirs: frozenset[str] = IGNORED_DIRS) -> list[Path]:
     """Усі файли репозиторію в стабільному порядку; службові директорії не обходяться.
 
     Директорії, які не вдалося прочитати, додаються в `errors`.
@@ -112,12 +113,14 @@ def walk_repo(repo_root: Path, errors: list[str]) -> list[Path]:
 
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo_root, onerror=record_error):
-        dirnames[:] = sorted(name for name in dirnames if name not in IGNORED_DIRS)
+        dirnames[:] = sorted(name for name in dirnames if name not in ignored_dirs)
         files.extend(Path(dirpath) / name for name in sorted(filenames))
     return files
 
 
-def keep_scannable(session: ScanSession, candidates: Iterable[Path]) -> list[Path]:
+def keep_scannable(
+    session: ScanSession, candidates: Iterable[Path], ignored_dirs: frozenset[str] = IGNORED_DIRS
+) -> list[Path]:
     """Лишає унікальні файли всередині репозиторію, тип яких цікавить модуль."""
     selected: list[Path] = []
     seen: set[Path] = set()
@@ -129,20 +132,25 @@ def keep_scannable(session: ScanSession, candidates: Iterable[Path]) -> list[Pat
         if resolved in seen:
             continue
         relative = resolved.relative_to(session.repo_root)
-        if is_ignored(relative) or classify_file(relative.as_posix()) is None:
+        if is_ignored(relative, ignored_dirs) or classify_file(relative.as_posix()) is None:
             continue
         seen.add(resolved)
         selected.append(resolved)
     return selected
 
 
-def select_files(session: ScanSession, target_files: tuple[Path, ...], errors: list[str]) -> list[Path]:
+def select_files(
+    session: ScanSession,
+    target_files: tuple[Path, ...],
+    errors: list[str],
+    ignored_dirs: frozenset[str] = IGNORED_DIRS,
+) -> list[Path]:
     """`target_files` (відносні шляхи рахуються від кореня) або, якщо їх немає, увесь репозиторій."""
     if target_files:
         candidates = [session.repo_root / target for target in target_files]
     else:
-        candidates = walk_repo(session.repo_root, errors)
-    return keep_scannable(session, candidates)
+        candidates = walk_repo(session.repo_root, errors, ignored_dirs)
+    return keep_scannable(session, candidates, ignored_dirs)
 
 
 # ---------------------------------------------------------------------------
@@ -210,14 +218,16 @@ def partner_paths(known: Iterable[str]) -> list[str]:
     return partners
 
 
-def find_partners(session: ScanSession, state: RunState) -> None:
+def find_partners(
+    session: ScanSession, state: RunState, ignored_dirs: frozenset[str] = IGNORED_DIRS
+) -> None:
     """Дочитує через сесію пари файлів для ENV001 (наприклад, `.env`, якого немає в `target_files`).
 
     Пари лише беруть участь у порівнянні: правила ENV002-ENV004 до них не застосовуються,
     і в `files_scanned` вони не рахуються. Відсутня пара просто пропускається.
     """
     for relative in partner_paths(state.texts):
-        if is_ignored(Path(relative)):
+        if is_ignored(Path(relative), ignored_dirs):
             continue
         outcome = session.read(session.repo_root / relative)  # відсутній файл повертається як FileSkipped
         if isinstance(outcome, FileReadError):
@@ -288,9 +298,10 @@ def run(context: RunContext, previous: tuple[ModuleReport, ...]) -> ModuleReport
         )
 
     state = RunState()
-    for path in select_files(session, context.target_files, state.errors):
+    ignored_dirs = ignored_dirs_for(context, IGNORED_DIRS)
+    for path in select_files(session, context.target_files, state.errors, ignored_dirs):
         scan_file(path, session, state)
-    find_partners(session, state)
+    find_partners(session, state, ignored_dirs)
     missing_vars = check_missing(state)
 
     findings = sorted(state.findings, key=lambda f: (f.file_path.as_posix() if f.file_path else "", f.line or 0))
