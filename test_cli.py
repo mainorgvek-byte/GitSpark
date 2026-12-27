@@ -496,3 +496,13 @@ def test_installed_hook_blocks_commit_with_findings(
     blocked = _git(repo, "commit", "-q", "-m", "bad")
     assert blocked.returncode != 0
     assert "HYG001" in blocked.stdout + blocked.stderr
+
+
+def test_unchecked_files_are_reported(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = _repo(tmp_path, {"big.py": "x" * (1024 * 1024 + 1)})
+
+    assert main(["scan", str(repo)]) == 0
+    text = capsys.readouterr().out
+
+    assert "Not checked (1):" in text
+    assert "big.py: too large" in text

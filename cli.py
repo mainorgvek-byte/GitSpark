@@ -53,6 +53,7 @@ EXIT_USAGE = 2  # некоректний запит, аргументи, пом�
 
 FORMATS = ("text", "json")
 
+MAX_SKIPPED_SHOWN = 10  # скільки пропущених файлів перелічити в тексті (у JSON завжди всі)
 HOOK_TEMPLATE = "assets/pre-commit"  # відносно пакета `GitSpark`
 HOOK_NAME = "pre-commit"
 HOOK_MARKER = "Installed by `gitspark init-hooks`"  # рядок у шаблоні: «цей хук наш»
@@ -241,6 +242,7 @@ def result_to_json(result: ScanRunResult) -> dict[str, JsonValue]:
         "status": result.status.value,
         "exit_code": result.exit_code,
         "skipped_modules": list(result.skipped_modules),
+        "skipped_files": [{"file_path": item.relative_path, "reason": item.reason} for item in result.skipped_files],
         "disk_reads": result.disk_reads,
         "duration_ms": round(result.duration_ms, 1),
         "findings": findings,
@@ -306,6 +308,12 @@ def result_to_text(result: ScanRunResult) -> str:
     if errors:
         lines += ["", "Errors:"]
         lines += [f"  {error}" for error in errors]
+    skipped = result.skipped_files
+    if skipped:
+        lines += ["", f"Not checked ({len(skipped)}):"]
+        lines += [f"  {item.relative_path}: {item.reason}" for item in skipped[:MAX_SKIPPED_SHOWN]]
+        if len(skipped) > MAX_SKIPPED_SHOWN:
+            lines.append(f"  ... and {len(skipped) - MAX_SKIPPED_SHOWN} more")
 
     all_findings = result.findings()
     lines += [
