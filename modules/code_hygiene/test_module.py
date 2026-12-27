@@ -9,10 +9,9 @@ from GitSpark.core.ModuleContracts import Finding, ModuleStatus, RunContext, Sev
 from GitSpark.core.ModuleRegistry import ModuleRegistry
 from GitSpark.core.RunSummary import build_summary
 from GitSpark.core.ScanSession import MAX_FILE_SIZE_BYTES, SESSION_OPTION, ScanSession
-from GitSpark.modules.secrets.module import MODULE_NAME, decide_status, run
+from GitSpark.modules.code_hygiene.module import MODULE_NAME, decide_status, run
 
-PASSWORD = "Hunter2Hunter2"
-SECRET_LINE = f'password = "{PASSWORD}"\n'
+EVAL_LINE = "result = eval(user_input)\n"  # HYG001, ERROR
 
 
 def _context(repo: Path, targets: tuple[Path, ...] = ()) -> RunContext:
@@ -38,16 +37,16 @@ def _repo(tmp_path: Path) -> Path:
 # --- обхід репозиторію та звіт ---------------------------------------------
 
 
-def test_scans_repo_and_reports_secret(tmp_path: Path) -> None:
+def test_scans_repo_and_reports_issue(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "src/app.py", "import os\n" + SECRET_LINE)
-    _write(repo, "README.md", "# Title\n")
+    _write(repo, "src/app.py", "import os\n" + EVAL_LINE)
+    _write(repo, "src/util.py", "x = 1\n")
 
     report = run(_context(repo), ())
 
     assert report.module_name == MODULE_NAME
     assert report.status is ModuleStatus.ERROR
-    assert [(f.rule_id, f.file_path, f.line) for f in report.findings] == [("SEC010", Path("src/app.py"), 2)]
+    assert [(f.rule_id, f.file_path, f.line) for f in report.findings] == [("HYG001", Path("src/app.py"), 2)]
     assert report.data["files_scanned"] == 2
     assert report.errors == ()
 
@@ -62,11 +61,74 @@ def test_clean_repo_is_ok(tmp_path: Path) -> None:
     assert report.findings == ()
 
 
-def test_dotenv_files_are_scanned(tmp_path: Path) -> None:
+def test_warning_only_gives_warning_status(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, ".env", "API_KEY=Xv8Qm2LpR7wZ\n")
+    _write(repo, "config.yml", "sslmode: disable\n")
 
-    assert [f.file_path for f in run(_context(repo), ()).findings] == [Path(".env")]
+    report = run(_context(repo), ())
+
+    assert [(f.rule_id, f.severity) for f in report.findings] == [("HYG012", Severity.WARNING)]
+    assert report.status is ModuleStatus.WARNING
+
+
+# --- добір за типом файлу --------------------------------------------------
+
+
+def test_each_supported_file_type_is_scanned(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "Dockerfile", "COPY .env /app/.env\n")
+    _write(repo, "Dockerfile.dev", "COPY .env /app/.env\n")
+    _write(repo, "requirements.txt", "--index-url http://pypi.corp/simple\n")
+    _write(repo, ".env.production", "DATABASE_URL=postgres://app:Xv8Qm2LpR7wZ@db.prod.internal/app\n")
+    _write(repo, ".gitignore", "!.env\n")
+    _write(repo, "config.yml", "sslmode: disable\n")
+    _write(repo, "deploy.sh", "git add .env\n")
+    _write(repo, "src/app.js", "const a = eval(x);\n")
+    _write(repo, "package.json", '{"dependencies": {"lib": "git+http://github.com/org/lib.git"}}\n')
+
+    report = run(_context(repo), ())
+
+    assert sorted(
+        (f.file_path.as_posix() if f.file_path is not None else "", f.rule_id)
+        for f in report.findings
+    ) == [
+               (".env.production", "HYG010"),
+               (".gitignore", "HYG020"),
+               ("Dockerfile", "HYG020"),
+               ("Dockerfile.dev", "HYG020"),
+               ("config.yml", "HYG012"),
+               ("deploy.sh", "HYG020"),
+               ("package.json", "HYG030"),
+               ("requirements.txt", "HYG030"),
+               ("src/app.js", "HYG001"),
+           ]
+    assert report.data["files_scanned"] == 9
+
+
+def test_prose_and_non_code_files_are_not_scanned(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    for relative in ("README.md", "notes.txt", "docs/guide.rst", "style.css", "data.csv", "logo.png"):
+        _write(repo, relative, EVAL_LINE)
+
+    report = run(_context(repo), ())
+
+    assert report.findings == ()
+    assert report.data["files_scanned"] == 0
+
+
+def test_ignored_directories_and_generated_files_are_not_scanned(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "src/ok.py", "x = 1\n")
+    for relative in (
+        "node_modules/pkg/index.js", ".git/hooks/pre-commit.py", "dist/bundle.js", ".venv/lib/x.py",
+        "__pycache__/m.py", "package-lock.json", "pnpm-lock.yaml", "app.min.js",
+    ):  # fmt: skip
+        _write(repo, relative, EVAL_LINE)
+
+    report = run(_context(repo), ())
+
+    assert report.findings == ()
+    assert report.data["files_scanned"] == 1
 
 
 # --- target_files ----------------------------------------------------------
@@ -74,8 +136,8 @@ def test_dotenv_files_are_scanned(tmp_path: Path) -> None:
 
 def test_target_files_limit_the_scan(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "a.py", SECRET_LINE)
-    _write(repo, "b.py", SECRET_LINE)
+    _write(repo, "a.py", EVAL_LINE)
+    _write(repo, "b.py", EVAL_LINE)
 
     relative = run(_context(repo, (Path("a.py"),)), ())
     absolute = run(_context(repo, (repo / "a.py",)), ())
@@ -87,57 +149,43 @@ def test_target_files_limit_the_scan(tmp_path: Path) -> None:
 
 def test_duplicate_targets_are_scanned_once(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "a.py", SECRET_LINE)
+    _write(repo, "a.py", EVAL_LINE)
 
     report = run(_context(repo, (Path("a.py"), Path("./a.py"))), ())
 
     assert len(report.findings) == 1
 
 
+def test_filters_apply_to_target_files_too(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "node_modules/x.js", EVAL_LINE)
+    _write(repo, "README.md", EVAL_LINE)
+
+    report = run(_context(repo, (Path("node_modules/x.js"), Path("README.md"))), ())
+
+    assert report.findings == ()
+    assert report.data["files_scanned"] == 0
+
+
 def test_missing_and_directory_targets_are_skipped(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "src/a.py", SECRET_LINE)
+    _write(repo, "src/a.py", EVAL_LINE)
 
     report = run(_context(repo, (Path("src"), Path("gone.py"))), ())
 
     assert report.findings == ()
     assert report.data["files_scanned"] == 0
-    assert report.data["files_skipped"] == 2
+    assert report.data["files_skipped"] == 1  # `gone.py`: типу відповідає, але це не файл; `src` відсіяно за типом
     assert report.errors == ()
 
 
-# --- фільтри ---------------------------------------------------------------
-
-
-def test_ignored_directories_and_files_are_not_scanned(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _write(repo, "src/ok.py", "x = 1\n")
-    for relative in (
-        "node_modules/pkg/index.js", ".git/config", "dist/bundle.js", ".venv/lib/x.py",
-        "__pycache__/m.py", "package-lock.json", "yarn.lock", "logo.png", "app.min.js", "bundle.js.map",
-    ):  # fmt: skip
-        _write(repo, relative, SECRET_LINE)
-
-    report = run(_context(repo), ())
-
-    assert report.findings == ()
-    assert report.data["files_scanned"] == 1
-
-
-def test_ignore_rules_apply_to_target_files_too(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _write(repo, "node_modules/x.py", SECRET_LINE)
-
-    report = run(_context(repo, (Path("node_modules/x.py"),)), ())
-
-    assert report.findings == ()
-    assert report.data["files_scanned"] == 0
+# --- великі й бінарні файли ------------------------------------------------
 
 
 def test_large_and_binary_files_are_skipped(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "huge.txt", SECRET_LINE + "a" * MAX_FILE_SIZE_BYTES)
-    _write(repo, "blob.dat", b"\x00\x01" + SECRET_LINE.encode())
+    _write(repo, "huge.py", EVAL_LINE + "a" * MAX_FILE_SIZE_BYTES)
+    _write(repo, "blob.py", b"\x00\x01" + EVAL_LINE.encode())
 
     report = run(_context(repo), ())
 
@@ -152,17 +200,17 @@ def test_large_and_binary_files_are_skipped(tmp_path: Path) -> None:
 
 def test_invalid_utf8_does_not_break_the_scan(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "latin.txt", b"caf\xe9 \xff\n" + SECRET_LINE.encode())
+    _write(repo, "latin.py", b"# caf\xe9 \xff\n" + EVAL_LINE.encode())
 
     report = run(_context(repo), ())
 
-    assert [(f.rule_id, f.line) for f in report.findings] == [("SEC010", 2)]
+    assert [(f.rule_id, f.line) for f in report.findings] == [("HYG001", 2)]
 
 
 def test_unreadable_file_is_reported_and_others_still_scanned(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "a.py", SECRET_LINE)
-    _write(repo, "b.py", SECRET_LINE)
+    _write(repo, "a.py", EVAL_LINE)
+    _write(repo, "b.py", EVAL_LINE)
     real_read_bytes = Path.read_bytes
 
     def flaky_read_bytes(self: Path) -> bytes:
@@ -216,7 +264,7 @@ def test_missing_repo_path_gives_error_report(tmp_path: Path) -> None:
 
 def test_targets_outside_repo_are_skipped(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    outside = _write(tmp_path, "outside/leak.py", SECRET_LINE)
+    outside = _write(tmp_path, "outside/leak.py", EVAL_LINE)
 
     report = run(_context(repo, (outside, Path("../outside/leak.py"))), ())
 
@@ -226,7 +274,7 @@ def test_targets_outside_repo_are_skipped(tmp_path: Path) -> None:
 
 def test_symlink_pointing_outside_repo_is_skipped(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    outside = _write(tmp_path, "outside/leak.py", SECRET_LINE)
+    outside = _write(tmp_path, "outside/leak.py", EVAL_LINE)
     try:
         (repo / "link.py").symlink_to(outside)
     except (OSError, NotImplementedError):
@@ -243,8 +291,8 @@ def test_symlink_pointing_outside_repo_is_skipped(tmp_path: Path) -> None:
 
 def test_identical_files_are_scanned_once_but_reported_separately(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "a/x.py", SECRET_LINE)
-    _write(repo, "b/y.py", SECRET_LINE)
+    _write(repo, "a/x.py", EVAL_LINE)
+    _write(repo, "b/y.py", EVAL_LINE)
 
     report = run(_context(repo), ())
 
@@ -258,7 +306,7 @@ def test_identical_files_are_scanned_once_but_reported_separately(tmp_path: Path
 
 def test_shared_session_reads_each_file_once_across_runs(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "a.py", SECRET_LINE)
+    _write(repo, "a.py", EVAL_LINE)
     _write(repo, "b.py", "x = 1\n")
     session = ScanSession(repo_root=repo)
     context = RunContext(repo_path=repo, mode="ci", options={SESSION_OPTION: session})
@@ -273,7 +321,7 @@ def test_shared_session_reads_each_file_once_across_runs(tmp_path: Path) -> None
 
 def test_each_run_without_shared_session_starts_fresh(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "a.py", SECRET_LINE)
+    _write(repo, "a.py", EVAL_LINE)
     _write(repo, "b.py", "x = 1\n")
 
     first = run(_context(repo), ())
@@ -285,7 +333,7 @@ def test_each_run_without_shared_session_starts_fresh(tmp_path: Path) -> None:
 
 def test_module_honours_limits_of_the_given_session(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "big.txt", SECRET_LINE)
+    _write(repo, "big.py", EVAL_LINE)
     session = ScanSession(repo_root=repo, max_file_size_bytes=10)
     context = RunContext(repo_path=repo, mode="ci", options={SESSION_OPTION: session})
 
@@ -323,7 +371,7 @@ def test_decide_status(severities: tuple[Severity, ...], has_errors: bool, expec
 
 def test_module_works_through_core_pipeline(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    _write(repo, "app.py", SECRET_LINE)
+    _write(repo, "app.py", EVAL_LINE)
     registry = ModuleRegistry()
     registry.register(MODULE_NAME, run)
 
@@ -333,4 +381,4 @@ def test_module_works_through_core_pipeline(tmp_path: Path) -> None:
     assert [r.module_name for r in result.reports] == [MODULE_NAME]
     assert summary.status is ModuleStatus.ERROR
     assert summary.exit_code == 1
-    assert [f.rule_id for f in summary.all_findings()] == ["SEC010"]
+    assert [f.rule_id for f in summary.all_findings()] == ["HYG001"]
