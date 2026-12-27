@@ -1,7 +1,34 @@
 #!/bin/sh
 # Installed by `gitspark init-hooks`
 
-staged_files=$(git diff --cached --name-only --diff-filter=ACM)
-[ -z "$staged_files" ] && exit 0
+# 1. Локальний хук репозиторію: глобальний core.hooksPath його вимикає.
+local_hook="$(git rev-parse --git-common-dir)/hooks/pre-commit"
+if [ -x "$local_hook" ] && ! [ "$local_hook" -ef "$0" ]; then
+    "$local_hook" "$@" || exit $?
+fi
 
-exec gitspark scan . --mode pre-commit --files $staged_files
+# 2. --no-renames: перейменований файл стає «доданим» і перевіряється повністю.
+if git diff --cached --quiet --no-renames --diff-filter=ACMT; then
+    exit 0
+fi
+
+# 3. Чим запускати GitSpark.
+if command -v gitspark >/dev/null 2>&1; then
+    set -- gitspark
+elif python3 -c "import GitSpark.cli" >/dev/null 2>&1; then
+    set -- python3 -m GitSpark.cli
+elif python -c "import GitSpark.cli" >/dev/null 2>&1; then
+    set -- python -m GitSpark.cli
+else
+    echo "gitspark: not found, commit is NOT checked" >&2
+    exit 0
+fi
+
+# 4. Скануємо застейджену версію, а не файли з диска. -z: пробіли, кирилиця, будь-які імена.
+staged_dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$staged_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+git diff --cached --name-only --no-renames --diff-filter=ACMT -z |
+    git checkout-index -z --stdin --prefix="$staged_dir/" || exit 1
+
+PYTHONUTF8=1 "$@" scan "$staged_dir" --mode pre-commit
