@@ -22,6 +22,7 @@
 Сесія мутабельна й живе лише в межах одного прогону: це не глобальний стан.
 """
 
+import codecs
 import hashlib
 import logging
 from collections.abc import Callable
@@ -49,6 +50,25 @@ BINARY_CHECK_BYTES = 8192
 # збереження (наступний запит прочитає їх із диска ще раз), тож пам'ять обмежена.
 MAX_CACHED_BYTES = 256 * 1024 * 1024
 
+# Причина пропуску для шляхів, які не є файлами (зокрема відсутніх).
+NOT_A_FILE = "not a regular file"
+
+# `RunContext.mode`, який передає pre-commit хук: усі файли прогону йдуть у коміт.
+PRE_COMMIT_MODE = "pre-commit"
+
+# Папки, які ігноруються при скані всього репозиторію, але перевіряються, якщо файл
+# вказано явно або він іде в коміт: раз його комітять, це вже не локальне сміття.
+COMMITTABLE_DIRS: frozenset[str] = frozenset({"dist", "build", ".vscode", ".idea"})
+
+# BOM -> кодування. UTF-32 LE починається з тих самих байтів, що й UTF-16 LE, тому він раніше.
+_BOM_ENCODINGS: tuple[tuple[bytes, str], ...] = (
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
 # Сканер модуля: (відносний шлях, текст) -> знахідки. Наприклад, `scan_text` з `rules.py`.
 Scanner = Callable[[str, str], tuple[Finding, ...]]
 
@@ -66,8 +86,11 @@ class FileContent:
     sha256: str
 
     def text(self) -> str:
-        """UTF-8; некоректні байти замінюються на U+FFFD, тож декодування не падає."""
-        return self.data.decode("utf-8", errors="replace")
+        """Кодування за BOM, інакше UTF-8. BOM у текст не потрапляє.
+
+        Некоректні байти замінюються на U+FFFD, тож декодування не падає.
+        """
+        return self.data.decode(bom_encoding(self.data) or "utf-8", errors="replace")
 
 
 @dataclass(frozen=True)
@@ -105,15 +128,22 @@ class ScanResult:
 def skip_reason(path: Path, max_file_size_bytes: int) -> str | None:
     """Чому файл не можна читати (не звичайний файл, завеликий), або `None`."""
     if not path.is_file():
-        return "not a regular file"
+        return NOT_A_FILE
     size = path.stat().st_size
     if size > max_file_size_bytes:
         return f"too large ({size} bytes)"
     return None
 
 
+def bom_encoding(data: bytes) -> str | None:
+    """Кодування за BOM на початку файлу або `None`."""
+    return next((encoding for bom, encoding in _BOM_ENCODINGS if data.startswith(bom)), None)
+
+
 def looks_binary(data: bytes) -> bool:
-    """Нульовий байт на початку файлу означає бінарні дані."""
+    """Нульовий байт на початку файлу означає бінарні дані (крім тексту UTF-16/32 з BOM)."""
+    if bom_encoding(data) not in (None, "utf-8-sig"):
+        return False
     return b"\x00" in data[:BINARY_CHECK_BYTES]
 
 
@@ -209,6 +239,15 @@ class ScanSession:
             self._cached_bytes += len(outcome.data)
         self._reads[resolved] = outcome
 
+    def skipped_files(self) -> tuple[FileSkipped, ...]:
+        """Наявні файли, вміст яких не перевірено (завеликі, бінарні), за шляхом."""
+        skipped = [
+            outcome
+            for outcome in self._reads.values()
+            if isinstance(outcome, FileSkipped) and outcome.reason != NOT_A_FILE
+        ]
+        return tuple(sorted(skipped, key=lambda item: item.relative_path))
+
     # --- кеш результатів сканування ---
 
     def scan(self, module_name: str, content: FileContent, scanner: Scanner) -> ScanResult:
@@ -226,6 +265,13 @@ class ScanSession:
         findings = scanner(content.relative_path, content.text())
         self._scans[key] = findings
         return ScanResult(findings=findings, from_cache=False)
+
+
+def ignored_dirs_for(context: RunContext, ignored_dirs: frozenset[str]) -> frozenset[str]:
+    """Папки, які ігнорує цей прогін: для явних файлів і коміту без `COMMITTABLE_DIRS`."""
+    if context.target_files or context.mode == PRE_COMMIT_MODE:
+        return ignored_dirs - COMMITTABLE_DIRS
+    return ignored_dirs
 
 
 def get_scan_session(context: RunContext) -> ScanSession:

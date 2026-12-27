@@ -65,6 +65,7 @@ def _counting_scanner(calls: list[str]) -> Scanner:
         (b"", False),
         (b"plain text", False),
         (b"a\x00b", True),
+        ("key=1".encode("utf-16"), False),  # UTF-16 з BOM це текст, хоч у ньому й нулі
         (b"a" * BINARY_CHECK_BYTES + b"\x00", False),  # нуль за межею перевірки не рахується
     ],
 )
@@ -457,3 +458,27 @@ def test_read_outcomes_are_frozen() -> None:
 
     with pytest.raises(FrozenInstanceError):
         skipped.reason = "other"  # type: ignore[misc]
+
+
+# --- кодування за BOM і перелік пропущених ---------------------------------
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32"])
+def test_text_is_decoded_by_bom(tmp_path: Path, encoding: str) -> None:
+    session = _session(tmp_path)
+    path = _write(session.repo_root / ".env", "ПАРОЛЬ=1\n".encode(encoding))
+
+    assert _read_content(session, path).text() == "ПАРОЛЬ=1\n"
+
+
+def test_skipped_files_lists_unchecked_but_not_missing(tmp_path: Path) -> None:
+    session = _session(tmp_path, max_file_size_bytes=10)
+    _write(session.repo_root / "huge.py", "x" * 11)
+    _write(session.repo_root / "blob.dat", b"\x00")
+    for name in ("huge.py", "blob.dat", "gone.py"):
+        session.read(session.repo_root / name)
+
+    assert session.skipped_files() == (
+        FileSkipped("blob.dat", "binary content"),
+        FileSkipped("huge.py", "too large (11 bytes)"),
+    )
