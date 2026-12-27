@@ -34,6 +34,7 @@ from GitSpark.core.ScanSession import (
     ScanResult,
     ScanSession,
     get_scan_session,
+    ignored_dirs_for,
 )
 from GitSpark.modules.secrets.rules import scan_text
 
@@ -83,15 +84,15 @@ IGNORED_SUFFIXES: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
-def is_ignored(relative: Path) -> bool:
+def is_ignored(relative: Path, ignored_dirs: frozenset[str] = IGNORED_DIRS) -> bool:
     """Чи треба пропустити файл за шляхом (службова директорія, ім'я, розширення)."""
-    if any(part in IGNORED_DIRS for part in relative.parts[:-1]):
+    if any(part in ignored_dirs for part in relative.parts[:-1]):
         return True
     name = relative.name.lower()
     return name in IGNORED_FILE_NAMES or name.endswith(IGNORED_SUFFIXES)
 
 
-def walk_repo(repo_root: Path, errors: list[str]) -> list[Path]:
+def walk_repo(repo_root: Path, errors: list[str], ignored_dirs: frozenset[str] = IGNORED_DIRS) -> list[Path]:
     """Усі файли репозиторію в стабільному порядку; службові директорії не обходяться.
 
     Директорії, які не вдалося прочитати, додаються в `errors`.
@@ -102,12 +103,14 @@ def walk_repo(repo_root: Path, errors: list[str]) -> list[Path]:
 
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(repo_root, onerror=record_error):
-        dirnames[:] = sorted(name for name in dirnames if name not in IGNORED_DIRS)
+        dirnames[:] = sorted(name for name in dirnames if name not in ignored_dirs)
         files.extend(Path(dirpath) / name for name in sorted(filenames))
     return files
 
 
-def keep_scannable(session: ScanSession, candidates: Iterable[Path]) -> list[Path]:
+def keep_scannable(
+    session: ScanSession, candidates: Iterable[Path], ignored_dirs: frozenset[str] = IGNORED_DIRS
+) -> list[Path]:
     """Лишає унікальні файли всередині репозиторію, що не потрапляють під ігнор."""
     selected: list[Path] = []
     seen: set[Path] = set()
@@ -116,20 +119,25 @@ def keep_scannable(session: ScanSession, candidates: Iterable[Path]) -> list[Pat
         if resolved is None:
             logger.warning("skip %s: outside the repository or unresolvable", candidate)
             continue
-        if resolved in seen or is_ignored(resolved.relative_to(session.repo_root)):
+        if resolved in seen or is_ignored(resolved.relative_to(session.repo_root), ignored_dirs):
             continue
         seen.add(resolved)
         selected.append(resolved)
     return selected
 
 
-def select_files(session: ScanSession, target_files: tuple[Path, ...], errors: list[str]) -> list[Path]:
+def select_files(
+    session: ScanSession,
+    target_files: tuple[Path, ...],
+    errors: list[str],
+    ignored_dirs: frozenset[str] = IGNORED_DIRS,
+) -> list[Path]:
     """`target_files` (відносні шляхи рахуються від кореня) або, якщо їх немає, увесь репозиторій."""
     if target_files:
         candidates = [session.repo_root / target for target in target_files]
     else:
-        candidates = walk_repo(session.repo_root, errors)
-    return keep_scannable(session, candidates)
+        candidates = walk_repo(session.repo_root, errors, ignored_dirs)
+    return keep_scannable(session, candidates, ignored_dirs)
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +188,7 @@ def run(context: RunContext, previous: tuple[ModuleReport, ...]) -> ModuleReport
         )
 
     errors: list[str] = []
-    files = select_files(session, context.target_files, errors)
+    files = select_files(session, context.target_files, errors, ignored_dirs_for(context, IGNORED_DIRS))
 
     findings: list[Finding] = []
     scanned = 0

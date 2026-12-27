@@ -334,3 +334,15 @@ def test_module_works_through_core_pipeline(tmp_path: Path) -> None:
     assert summary.status is ModuleStatus.ERROR
     assert summary.exit_code == 1
     assert [f.rule_id for f in summary.all_findings()] == ["SEC010"]
+
+
+
+def test_target_in_dist_is_checked_but_full_scan_ignores_it(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _write(repo, "dist/a.py", SECRET_LINE)
+
+    full = run(_context(repo), ())
+    target = run(_context(repo, (Path("dist/a.py"),)), ())
+
+    assert full.findings == ()
+    assert [finding.rule_id for finding in target.findings] == ["SEC010"]
