@@ -48,7 +48,7 @@ gitspark init-hooks --repo ~/my-project
 - Репозиторій, де задано власний `core.hooksPath` (наприклад, через husky), перекриває
   глобальне налаштування, і GitSpark там не запускається.
 - Вимкнути глобальний хук: `git config --global --unset core.hooksPath`.
-В- Вимкнути хук проєкту: `git config --local --unset core.hooksPath` і видалити `.git/hooks/pre-commit`.
+- Вимкнути хук проєкту: `git config --local --unset core.hooksPath` і видалити `.git/hooks/pre-commit`.
   Глобальний хук, якщо він є, далі перевірятиме цей проєкт.
 
 Хук запускає GitSpark тим Python, з якого його встановлено. Якщо це неможливо, пробує команду `gitspark`,
